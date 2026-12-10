@@ -1,0 +1,222 @@
+# ─────────────────────────────────────────────────────────────
+#  libretro core build
+#
+#  The core is the emulator without its SDL frontend: no window, no SDL audio
+#  device, no debugger. All it needs is a C compiler and libm; FLASHEM_NO_SDL
+#  keeps audio.c from reaching for SDL headers a core build has no use for.
+#
+#  make -f Makefile.libretro platform=unix
+# ─────────────────────────────────────────────────────────────
+
+TARGET_NAME := flashem
+ifeq ($(platform),)
+	platform = unix
+	ifeq ($(shell uname -s),)
+		platform = win
+	else ifneq ($(findstring MINGW,$(shell uname -s)),)
+		platform = win
+	else ifneq ($(findstring Darwin,$(shell uname -s)),)
+		platform = osx
+	endif
+endif
+
+CORE_DIR := .
+SOURCES_C := \
+	$(CORE_DIR)/src/flashem_libretro.c \
+	$(CORE_DIR)/src/vflash.c \
+	$(CORE_DIR)/src/hw.c \
+	$(CORE_DIR)/src/zevio_dsp.c \
+	$(CORE_DIR)/src/mjp_hle.c \
+	$(CORE_DIR)/src/zsp400.c \
+	$(CORE_DIR)/src/midi.c \
+	$(CORE_DIR)/src/cdda_dma.c \
+	$(CORE_DIR)/src/arm9.c \
+	$(CORE_DIR)/src/cp15.c \
+	$(CORE_DIR)/src/cdrom.c \
+	$(CORE_DIR)/src/cdsp.c \
+	$(CORE_DIR)/src/ge.c \
+	$(CORE_DIR)/src/audio.c \
+	$(CORE_DIR)/src/disasm.c
+
+LIBS := -lm
+fpic :=
+SHARED :=
+
+# The core is dlopened next to a frontend that has symbols of its own; without
+# this the dynamic linker can bind our calls to the frontend's copies.
+LINK_VERSION_SCRIPT := -Wl,--version-script=$(CORE_DIR)/link.T -Wl,-Bsymbolic
+
+# ── Unix ─────────────────────────────────────────────────────
+ifneq (,$(findstring unix,$(platform)))
+	TARGET := $(TARGET_NAME)_libretro.so
+	fpic := -fPIC
+	SHARED := -shared $(LINK_VERSION_SCRIPT)
+	# the rasteriser's helper threads (ge.c)
+	LIBS += -pthread
+	ifneq (,$(findstring Haiku,$(shell uname -s)))
+		LIBS :=
+	endif
+
+# ── macOS ────────────────────────────────────────────────────
+else ifeq ($(platform), osx)
+	TARGET := $(TARGET_NAME)_libretro.dylib
+	fpic := -fPIC
+	SHARED := -dynamiclib
+	ifeq ($(CROSS_COMPILE),1)
+		TARGET_RULE = -target $(LIBRETRO_APPLE_PLATFORM) -isysroot $(LIBRETRO_APPLE_ISYSROOT)
+		CFLAGS += $(TARGET_RULE)
+		LDFLAGS += $(TARGET_RULE)
+	endif
+
+# ── iOS / tvOS ───────────────────────────────────────────────
+else ifneq (,$(findstring ios,$(platform)))
+	TARGET := $(TARGET_NAME)_libretro_ios.dylib
+	fpic := -fPIC
+	SHARED := -dynamiclib
+	MINVERSION := -miphoneos-version-min=12.0
+	IOSSDK := $(shell xcodebuild -version -sdk iphoneos Path 2>/dev/null)
+	CC := cc -arch arm64 -isysroot $(IOSSDK) $(MINVERSION)
+	CFLAGS += -DIOS
+
+# ── Android ──────────────────────────────────────────────────
+else ifneq (,$(findstring android,$(platform)))
+	TARGET := $(TARGET_NAME)_libretro_android.so
+	fpic := -fPIC
+	SHARED := -shared $(LINK_VERSION_SCRIPT)
+	CC = $(ANDROID_CC)
+
+# ── Emscripten ───────────────────────────────────────────────
+else ifeq ($(platform), emscripten)
+	TARGET := $(TARGET_NAME)_libretro_emscripten.bc
+	STATIC_LINKING = 1
+
+# ── Switch 2 (libounce) ──────────────────────────────────────
+# A dynamic core: a shared object turned into an NRO by elf2nro. The ARM9 runs
+# on the interpreter without JIT=1.
+else ifeq ($(platform), libounce)
+	include $(DEVKITPRO)/libounce/switch2_rules
+	CC := $(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-gcc
+	CXX := $(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-g++
+	TARGET := $(TARGET_NAME)_libretro_libounce.nro
+	TARGET_ELF := $(TARGET:.nro=.elf)
+	fpic := $(SWITCH2_SHARED_ARCH)
+	CFLAGS += $(CPPFLAGS) -I$(LIBNX)/include
+	# switch2vars.sh with OUNCE_SHARED=1 (the buildbot) has the specs in LDFLAGS
+	# already; given twice, the linker script is an error
+	SHARED := $(if $(findstring switch_shared.specs,$(LDFLAGS)),,-specs=$(SWITCH2_SHARED_SPECS)) -shared -Wl,-soname,$(TARGET) \
+		-Wl,--version-script=$(abspath $(CORE_DIR)/link.T) -Wl,-Bsymbolic
+	LDFLAGS += $(SWITCH2_SHARED_LIBPATHS) $(OVERLAY_LIBPATHS)
+
+# ── Windows (MinGW) ──────────────────────────────────────────
+else
+	TARGET := $(TARGET_NAME)_libretro.dll
+	# cross-compiling from Linux/WSL: MinGW-w64 unless CC was given
+	ifneq ($(OS),Windows_NT)
+		ifeq ($(origin CC),default)
+			CC := x86_64-w64-mingw32-gcc
+		endif
+		ifeq ($(origin CXX),default)
+			CXX := x86_64-w64-mingw32-g++
+		endif
+	endif
+	SHARED := -shared -static-libgcc -Wl,--no-undefined $(LINK_VERSION_SCRIPT)
+endif
+
+ifeq ($(DEBUG), 1)
+	CFLAGS += -O0 -g
+else
+	CFLAGS += -O2 -DNDEBUG
+endif
+
+# Own suffix, so objects left by the standalone Makefile (built without -fPIC
+# and with SDL) are never linked into the core.
+OBJECTS := $(SOURCES_C:.c=.lr.o)
+CFLAGS  += -Wall -Wextra -std=gnu11 $(fpic) -I$(CORE_DIR)/src -DFLASHEM_NO_SDL
+
+# JIT=1: the ARM9 on dynarmic, built with tools/build_dynarmic.sh into
+# DYNARMIC_BUILD; the core is then linked as C++. When DYNARMIC_BUILD has no
+# build yet, the makefile runs the script itself (once, while it is read), so
+# a plain `make JIT=1` is enough, as on the buildbot: a MinGW CC cross-builds
+# it for Windows, and the macOS arm64 cross build gets that architecture.
+LINK := $(CC)
+ifeq ($(JIT), 1)
+DYNARMIC_BUILD ?= build/dynarmic
+ifeq ($(wildcard $(DYNARMIC_BUILD)/libs.txt),)
+DYNARMIC_CMAKE_ARGS := -DCMAKE_C_COMPILER=$(firstword $(CC)) -DCMAKE_CXX_COMPILER=$(firstword $(CXX))
+# the toolchain file has the compilers and flags; the buildbot's environment
+# (switch2vars.sh) would give the linker specs a second time
+ifeq ($(platform), libounce)
+DYNARMIC_CMAKE_ARGS := -DCMAKE_TOOLCHAIN_FILE=$(DEVKITPRO)/libounce/cmake/Switch2.cmake -DOUNCE_SHARED=ON -DCMAKE_POLICY_DEFAULT_CMP0167=OLD
+DYNARMIC_ENV := env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS -u LIBS -u CC -u CXX CFLAGS=-D_GNU_SOURCE CXXFLAGS=-D_GNU_SOURCE SWITCH2=1
+endif
+ifneq (,$(findstring mingw,$(CC)))
+ifneq ($(OS),Windows_NT)
+DYNARMIC_CMAKE_ARGS += -DCMAKE_SYSTEM_NAME=Windows
+endif
+endif
+ifeq ($(platform), osx)
+# dynarmic's fastmem handler (not used here, memory goes through callbacks) has
+# mig make arm64 code as well, which the older SDK of the buildbot's x64 Macs
+# can't: OFF leaves the handler out
+DYNARMIC_CMAKE_ARGS += -DMACH_EXC_DEFS_DIR=OFF
+ifneq (,$(findstring arm64,$(LIBRETRO_APPLE_PLATFORM)))
+DYNARMIC_CMAKE_ARGS += -DCMAKE_OSX_ARCHITECTURES=arm64
+endif
+endif
+$(info Building dynarmic into $(DYNARMIC_BUILD))
+DYNARMIC_STATUS := $(shell $(DYNARMIC_ENV) sh $(CORE_DIR)/tools/build_dynarmic.sh $(DYNARMIC_BUILD) $(DYNARMIC_CMAKE_ARGS) >&2 && echo ok)
+ifneq ($(DYNARMIC_STATUS),ok)
+$(error Building dynarmic failed (tools/build_dynarmic.sh))
+endif
+endif
+DYNARMIC_LIBS  := $(shell cat $(DYNARMIC_BUILD)/libs.txt 2>/dev/null)
+CXXFLAGS += -std=c++20 -O2 $(fpic) -I$(CORE_DIR)/src \
+	-I$(CORE_DIR)/external/dynarmic/src -I$(CORE_DIR)/external/dynarmic/externals/mcl/include
+CFLAGS   += -DFLASHEM_JIT
+OBJECTS  += $(CORE_DIR)/src/jit.lr.o
+ifeq ($(platform), osx)
+LIBS     += $(DYNARMIC_LIBS)
+else ifeq ($(platform), libounce)
+CXXFLAGS += $(CPPFLAGS) -I$(LIBNX)/include -D_GNU_SOURCE
+LIBS     += -Wl,--start-group $(DYNARMIC_LIBS) -Wl,--end-group
+else
+LIBS     += -Wl,--start-group $(DYNARMIC_LIBS) -Wl,--end-group -static-libstdc++
+endif
+ifneq (,$(findstring unix,$(platform)))
+LIBS     += -ldl
+endif
+LINK     := $(CXX)
+endif
+
+.DEFAULT_GOAL := all
+all: $(TARGET)
+
+# Header dependencies, written by the compiler and read back (see Makefile).
+CFLAGS  += -MMD -MP
+DEPS    := $(OBJECTS:.o=.d)
+-include $(DEPS)
+
+ifeq ($(STATIC_LINKING), 1)
+$(TARGET): $(OBJECTS)
+	$(AR) rcs $@ $(OBJECTS)
+else ifeq ($(platform), libounce)
+$(TARGET_ELF): $(OBJECTS)
+	$(LINK) $(fpic) $(SHARED) $(LDFLAGS) -o $@ $(OBJECTS) $(LIBS)
+
+$(TARGET): $(TARGET_ELF)
+	$(DEVKITPRO)/tools/bin/elf2nro $< $@
+else
+$(TARGET): $(OBJECTS)
+	$(LINK) $(fpic) $(SHARED) $(LDFLAGS) -o $@ $(OBJECTS) $(LIBS)
+endif
+
+%.lr.o: %.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+%.lr.o: %.cpp
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
+
+clean:
+	rm -f $(OBJECTS) $(DEPS) $(TARGET) $(TARGET_ELF)
+
+.PHONY: all clean
